@@ -6,12 +6,12 @@ import { useParams } from 'next/navigation';
 import Image from 'next/image';
 import Link from 'next/link';
 import { useDoc, useFirestore, useMemoFirebase, useCollection } from '@/firebase';
-import { doc, updateDoc, increment, arrayUnion, arrayRemove, addDoc, serverTimestamp, collection, query, orderBy, deleteDoc } from 'firebase/firestore';
+import { doc, updateDoc, increment, arrayUnion, arrayRemove, addDoc, serverTimestamp, collection, query, orderBy, limit, deleteDoc } from 'firebase/firestore';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { ThumbsUp, Calendar, Wrench, MessageSquare, Send, Tag, UserPlus, UserCheck, Share2, Download, Info, Plus, Eye } from 'lucide-react';
-import { useState, useEffect } from 'react';
+import { ThumbsUp, Calendar, Wrench, MessageSquare, Send, Tag, UserPlus, UserCheck, Share2, Download, Info, Plus, Eye, Loader2 } from 'lucide-react';
+import { useState, useEffect, useMemo } from 'react';
 import { format, formatDistanceToNowStrict } from 'date-fns';
 import { uz } from 'date-fns/locale';
 import type { Project, Designer, Comment } from '@/lib/types';
@@ -30,6 +30,9 @@ import { useModalContext } from '@/components/project-detail-modal';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Separator } from '@/components/ui/separator';
 import { cn } from '@/lib/utils';
+import JSZip from 'jszip';
+import { saveAs } from 'file-saver';
+import { sendNotification } from '@/components/PushNotificationsProvider';
 
 
 function CommentSkeleton() {
@@ -59,6 +62,7 @@ export default function ProjectDetailsPage() {
 
   const [isLiked, setIsLiked] = useState(false);
   const [isLikeLoading, setIsLikeLoading] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxStartIndex, setLightboxStartIndex] = useState(0);
   const [newComment, setNewComment] = useState("");
@@ -73,20 +77,18 @@ export default function ProjectDetailsPage() {
   
   useEffect(() => {
     if (id && db) {
-        const projectRef = doc(db, 'projects', id);
-        const viewedKey = `viewed_${id}`;
-        // Only increment view count if not in modal view
-        if (!modalContext?.projectId) {
-            const viewed = sessionStorage.getItem(viewedKey);
-            if (!viewed) {
-              updateDoc(projectRef, {
-                  viewCount: increment(1)
-              }).catch(err => console.error("Failed to increment view count: ", err));
-              sessionStorage.setItem(viewedKey, 'true');
-            }
-        }
+      const projectRef = doc(db, 'projects', id);
+      const viewedKey = `viewed_${id}`;
+      const viewed = sessionStorage.getItem(viewedKey);
+      
+      if (!viewed) {
+        updateDoc(projectRef, {
+          viewCount: increment(1)
+        }).catch(err => console.error("Failed to increment view count: ", err));
+        sessionStorage.setItem(viewedKey, 'true');
+      }
     }
-  }, [id, db, modalContext?.projectId]);
+  }, [id, db]);
 
 
   const designerDocRef = useMemoFirebase(() => 
@@ -94,13 +96,25 @@ export default function ProjectDetailsPage() {
   , [db, project]);
   const { data: designer, isLoading: isDesignerLoading } = useDoc<Designer>(designerDocRef);
 
-  const commentsQuery = useMemoFirebase(() => 
-      (db && id) 
-          ? query(collection(db, `projects/${id}/comments`), orderBy('createdAt', 'asc')) 
+  // Optimized: Limit comments to most recent 50 by default
+  // This prevents loading thousands of comments on popular projects
+  const commentsQuery = useMemoFirebase(() =>
+      (db && id)
+          ? query(
+              collection(db, `projects/${id}/comments`),
+              orderBy('createdAt', 'desc'), // Changed to desc to get most recent first
+              limit(50) // Limit to 50 most recent comments
+            )
           : null,
       [db, id]
   );
-  const { data: comments, isLoading: areCommentsLoading } = useCollection<Comment>(commentsQuery);
+  const { data: commentsData, isLoading: areCommentsLoading } = useCollection<Comment>(commentsQuery);
+
+  // Reverse to show oldest first (maintaining original UX)
+  const comments = useMemo(() => {
+    if (!commentsData) return [];
+    return [...commentsData].reverse();
+  }, [commentsData]);
 
   useEffect(() => {
     if (user && project?.likes) {
@@ -128,25 +142,59 @@ export default function ProjectDetailsPage() {
   };
 
   const handleDownload = async () => {
-      if (!project?.imageUrl) return;
+      if (!project?.imageUrls || project.imageUrls.length === 0) {
+        toast({
+            variant: "destructive",
+            title: "Xatolik",
+            description: "Yuklab olish uchun rasmlar topilmadi.",
+        });
+        return;
+      }
+      
+      setIsDownloading(true);
+      toast({
+          title: "Arxivlanmoqda...",
+          description: "Rasmlar ZIP-arxivga joylanmoqda. Bu biroz vaqt olishi mumkin.",
+      });
+
       try {
-        const response = await fetch(project.imageUrl);
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${project.name.replace(/ /g, '_')}.jpg`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.URL.revokeObjectURL(url);
-        toast({ title: "Muvaffaqiyatli", description: "Rasm yuklab olinmoqda." });
+        const zip = new JSZip();
+
+        // Optimized: Fetch all images in parallel instead of sequentially
+        const downloadPromises = project.imageUrls.map(async (url, i) => {
+            try {
+                const response = await fetch(url);
+                const blob = await response.blob();
+                // Get file extension from url or blob type
+                const fileExtension = url.split('.').pop()?.split('?')[0] || blob.type.split('/')[1] || 'jpg';
+                return { blob, fileName: `image-${i + 1}.${fileExtension}` };
+            } catch (err) {
+                console.error(`Failed to download image ${i + 1}:`, err);
+                return null; // Return null for failed downloads
+            }
+        });
+
+        const downloadResults = await Promise.all(downloadPromises);
+
+        // Add successfully downloaded images to zip
+        downloadResults.forEach(result => {
+            if (result) {
+                zip.file(result.fileName, result.blob);
+            }
+        });
+
+        const content = await zip.generateAsync({ type: "blob" });
+        saveAs(content, `${project.name.replace(/ /g, '_')}.zip`);
+
       } catch (error) {
          toast({
             variant: "destructive",
             title: "Xatolik",
-            description: "Rasmni yuklab olishda xatolik yuz berdi.",
+            description: "Rasmlarni arxivlashda xatolik yuz berdi.",
         });
+         console.error("ZIP Error: ", error);
+      } finally {
+        setIsDownloading(false);
       }
   };
 
@@ -163,19 +211,19 @@ export default function ProjectDetailsPage() {
   
       setIsSubmittingComment(true);
       try {
-          const commentsCollectionRef = collection(db, `projects/${id}/comments`);
-          await addDoc(commentsCollectionRef, {
+          const commentData = {
               projectId: id,
               userId: user.id,
               userName: user.name,
               userPhotoURL: user.image || '',
               content: newComment,
               createdAt: serverTimestamp(),
-          });
+          };
+          const commentsCollectionRef = collection(db, `projects/${id}/comments`);
+          await addDoc(commentsCollectionRef, commentData);
   
           if (project.designerId !== user.id) {
-              const notificationsRef = collection(db, "notifications");
-              await addDoc(notificationsRef, {
+              const notificationData = {
                   userId: project.designerId,
                   type: 'comment',
                   senderId: user.id,
@@ -186,6 +234,16 @@ export default function ProjectDetailsPage() {
                   projectName: project.name,
                   messageSnippet: newComment.substring(0, 50) + (newComment.length > 50 ? '...' : ''),
                   createdAt: serverTimestamp(),
+              };
+              const notificationsRef = collection(db, "notifications");
+              await addDoc(notificationsRef, notificationData);
+
+              // Send push notification
+              await sendNotification({
+                targetUserId: project.designerId,
+                title: 'Yangi Izoh ✍️',
+                body: `${user.name || 'Kimdir'} loyihangizga izoh qoldirdi: "${project.name}"`,
+                url: `/projects/${project.id}`
               });
           }
   
@@ -234,6 +292,14 @@ export default function ProjectDetailsPage() {
                   projectName: project.name,
                   createdAt: serverTimestamp(),
               });
+
+              // Send push notification
+              await sendNotification({
+                targetUserId: project.designerId,
+                title: 'Yangi "Like" 👍',
+                body: `${user.name || 'Kimdir'} sizning "${project.name}" loyihangizni yoqtirdi.`,
+                url: `/projects/${project.id}`
+              });
             }
         }
     } catch (err) {
@@ -276,6 +342,14 @@ export default function ProjectDetailsPage() {
                   senderPhotoURL: user.image || '',
                   isRead: false,
                   createdAt: serverTimestamp(),
+              });
+
+              // Send push notification
+              await sendNotification({
+                targetUserId: designer.id,
+                title: 'Yangi Obunachi 👋',
+                body: `${user.name || 'Kimdir'} sizga obuna bo'ldi.`,
+                url: `/designers/${user.id}`
               });
             }
         }
@@ -346,8 +420,8 @@ export default function ProjectDetailsPage() {
               <Button onClick={handleShare} variant="ghost" size="icon" className="h-14 w-14 rounded-full">
                   <Share2 className="h-6 w-6" />
               </Button>
-              <Button onClick={handleDownload} variant="ghost" size="icon" className="h-14 w-14 rounded-full">
-                  <Download className="h-6 w-6" />
+              <Button onClick={handleDownload} variant="ghost" size="icon" className="h-14 w-14 rounded-full" disabled={isDownloading}>
+                  {isDownloading ? <Loader2 className="h-6 w-6 animate-spin" /> : <Download className="h-6 w-6" />}
               </Button>
           </div>
       </div>
@@ -439,6 +513,10 @@ export default function ProjectDetailsPage() {
                              <Button onClick={handleShare} variant="ghost" size="lg" className="flex-col h-auto gap-1 text-foreground">
                                 <Share2 className="h-6 w-6" />
                                  <span className="text-xs">Ulashish</span>
+                             </Button>
+                             <Button onClick={handleDownload} variant="ghost" size="lg" className="flex-col h-auto gap-1 text-foreground" disabled={isDownloading}>
+                                {isDownloading ? <Loader2 className="h-6 w-6 animate-spin" /> : <Download className="h-6 w-6" />}
+                                 <span className="text-xs">Yuklash</span>
                              </Button>
                        </div>
                   </div>
@@ -574,5 +652,3 @@ export default function ProjectDetailsPage() {
     </div>
   );
 }
-
-    

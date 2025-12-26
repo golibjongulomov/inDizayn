@@ -20,6 +20,8 @@ import { format, isSameDay } from 'date-fns';
 import { uz } from 'date-fns/locale';
 import Link from 'next/link';
 import { useDebounce } from 'use-debounce';
+import { sendNotification } from './PushNotificationsProvider';
+
 
 type OptimisticMessage = Message & { status?: 'uploading' | 'sent' | 'failed' };
 
@@ -241,39 +243,62 @@ export default function ChatWindow({ currentUser, selectedUserId, onBack }: Chat
   );
   const { data: partner, isLoading: partnerLoading } = useDoc<Designer>(recipientDocRef);
 
-  const messagesQuery = useMemoFirebase(
+  // Optimized: Fetch only messages for the specific conversation
+  // We fetch two queries in parallel - messages sent by current user to selected user,
+  // and messages sent by selected user to current user
+  const messagesQuery1 = useMemoFirebase(
     () => db && currentUser?.id && selectedUserId
         ? query(
             collection(db, 'messages'),
-            or(
-                where('senderId', '==', currentUser.id),
-                where('receiverId', '==', currentUser.id)
-            ),
+            where('senderId', '==', currentUser.id),
+            where('receiverId', '==', selectedUserId),
             orderBy('createdAt', 'asc')
           )
         : null,
     [db, currentUser.id, selectedUserId]
   );
-  const { data: allMessages, isLoading: messagesLoading } = useCollection<Message>(messagesQuery);
-  
+  const messagesQuery2 = useMemoFirebase(
+    () => db && currentUser?.id && selectedUserId
+        ? query(
+            collection(db, 'messages'),
+            where('senderId', '==', selectedUserId),
+            where('receiverId', '==', currentUser.id),
+            orderBy('createdAt', 'asc')
+          )
+        : null,
+    [db, currentUser.id, selectedUserId]
+  );
+
+  const { data: sentMessages, isLoading: sentMessagesLoading } = useCollection<Message>(messagesQuery1);
+  const { data: receivedMessages, isLoading: receivedMessagesLoading } = useCollection<Message>(messagesQuery2);
+  const messagesLoading = sentMessagesLoading || receivedMessagesLoading;
+
+  // Combine and sort messages from both queries
   const conversationMessages = useMemo(() => {
-    if (!allMessages || !selectedUserId) return [];
-    return allMessages.filter(msg => 
-        (msg.senderId === currentUser.id && msg.receiverId === selectedUserId) ||
-        (msg.senderId === selectedUserId && msg.receiverId === currentUser.id)
-    )
-  }, [allMessages, selectedUserId, currentUser.id]);
+    const allConversationMessages = [
+      ...(sentMessages || []),
+      ...(receivedMessages || [])
+    ];
+    return allConversationMessages.sort((a, b) => {
+      const aTime = a.createdAt instanceof Timestamp ? a.createdAt.toMillis() : 0;
+      const bTime = b.createdAt instanceof Timestamp ? b.createdAt.toMillis() : 0;
+      return aTime - bTime;
+    });
+  }, [sentMessages, receivedMessages]);
 
     const getMessageTime = (message: Message | OptimisticMessage): number => {
         const createdAt = message.createdAt;
         if (!createdAt) return 0;
 
+        // Firestore Timestamp
         if (createdAt instanceof Timestamp) {
             return createdAt.toMillis();
         }
+        // JavaScript Date (for optimistic updates)
         if (createdAt instanceof Date) { 
             return createdAt.getTime();
         }
+        // Firestore ServerTimestamp placeholder
         if (typeof createdAt === 'object' && 'seconds' in createdAt && typeof (createdAt as any).seconds === 'number') {
             return (createdAt as any as Timestamp).toMillis();
         }
@@ -463,7 +488,7 @@ export default function ChatWindow({ currentUser, selectedUserId, onBack }: Chat
             audioUrl: mode === 'audio' ? localMediaUrl : undefined,
             videoUrl: mode === 'video' ? localMediaUrl : undefined,
             content: '',
-            createdAt: new Date(), 
+            createdAt: Timestamp.now(),
             isRead: false,
             status: 'uploading',
         };
@@ -497,6 +522,10 @@ export default function ChatWindow({ currentUser, selectedUserId, onBack }: Chat
             });
             
              if(partner) {
+                const notificationTitle = mode === 'audio' ? 'Ovozli xabar 🎙️' : 'Video xabar 📹';
+                const notificationBody = `${currentUser.name || 'Kimdir'} sizga yangi ${mode === 'audio' ? 'ovozli' : 'video'} xabar yubordi.`;
+
+                // Firestore notification
                 const notificationsRef = collection(db, "notifications");
                 await addDoc(notificationsRef, {
                   userId: partner.id,
@@ -507,6 +536,14 @@ export default function ChatWindow({ currentUser, selectedUserId, onBack }: Chat
                   isRead: false,
                   messageSnippet: mode === 'audio' ? "Ovozli xabar" : "Video xabar",
                   createdAt: serverTimestamp(),
+                });
+
+                // Push notification
+                await sendNotification({
+                    targetUserId: partner.id,
+                    title: notificationTitle,
+                    body: notificationBody,
+                    url: `/messages?userId=${currentUser.id}`
                 });
             }
             setOptimisticMessages(prev => prev.filter(m => m.id !== optimisticId));
@@ -535,6 +572,7 @@ export default function ChatWindow({ currentUser, selectedUserId, onBack }: Chat
       });
       
       if(partner) {
+          // Firestore Notification
           const notificationsRef = collection(db, "notifications");
           await addDoc(notificationsRef, {
             userId: partner.id,
@@ -546,6 +584,14 @@ export default function ChatWindow({ currentUser, selectedUserId, onBack }: Chat
             messageSnippet: text.substring(0, 50) + (text.length > 50 ? '...' : ''),
             createdAt: serverTimestamp(),
           });
+          
+          // Push Notification
+           await sendNotification({
+                targetUserId: partner.id,
+                title: `Yangi xabar: ${currentUser.name || 'Kimdir'}`,
+                body: text,
+                url: `/messages?userId=${currentUser.id}`
+           });
       }
     } catch (error) {
       console.error("Xabar yuborishda xatolik:", error);
@@ -574,28 +620,29 @@ export default function ChatWindow({ currentUser, selectedUserId, onBack }: Chat
         const messageElements: React.ReactNode[] = [];
 
         combinedMessages.forEach((msg, index) => {
-            const msgDate = (msg.createdAt as Timestamp)?.toDate();
-            if (!msgDate) {
-                 messageElements.push(renderMessage(msg));
+            const msgTime = getMessageTime(msg);
+            if (msgTime === 0) {
+                 messageElements.push(renderMessage(msg, `msg-${msg.id || index}`));
                  return;
             };
+            const msgDate = new Date(msgTime);
 
             if (!lastDate || !isSameDay(msgDate, lastDate)) {
                 messageElements.push(
-                    <div key={`date-${msg.id}`} className="text-center text-xs text-muted-foreground my-4">
+                    <div key={`date-${msg.id || index}`} className="text-center text-xs text-muted-foreground my-4">
                         {format(msgDate, 'd MMMM, yyyy', { locale: uz })}
                     </div>
                 );
             }
             lastDate = msgDate;
-            messageElements.push(renderMessage(msg));
+            messageElements.push(renderMessage(msg, `msg-${msg.id || index}`));
         });
         return messageElements;
     }
 
-    const renderMessage = (msg: Message | OptimisticMessage) => (
+    const renderMessage = (msg: Message | OptimisticMessage, key: string) => (
          <div
-            key={msg.id}
+            key={key}
             className={cn(
                 'flex items-end gap-2 my-2 max-w-[80%] clear-both',
                 msg.senderId === currentUser.id ? 'ml-auto flex-row-reverse' : 'mr-auto'
@@ -822,5 +869,3 @@ export default function ChatWindow({ currentUser, selectedUserId, onBack }: Chat
     </div>
   );
 }
-
-    

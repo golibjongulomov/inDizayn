@@ -1,11 +1,9 @@
-
-
 import { Timestamp } from "firebase/firestore";
 
 // Corresponds to the 'users' collection in Firestore
 export interface Designer {
-  id: string; // The user's UID from Firebase Auth (now from next-auth token.sub)
-  uid: string;
+  id: string; // The document ID from Firestore
+  uid: string; // The user's UID from Firebase Auth
   name: string;
   email: string;
   photoURL?: string;
@@ -17,6 +15,8 @@ export interface Designer {
   phoneNumber?: string;
   telegramUrl?: string;
   createdAt: Timestamp;
+  pushSubscriptions?: any[]; // For Web Push Notifications
+  pushNotificationsEnabled?: boolean; // User preference for push notifications
 }
 
 // Corresponds to the 'projects' collection in Firestore
@@ -101,6 +101,3 @@ declare module 'next-auth/jwt' {
     id: string;
   }
 }
-    
-
-    

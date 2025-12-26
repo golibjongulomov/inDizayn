@@ -1,23 +1,14 @@
+
 "use client";
 
 import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
-import { useCollection, useFirestore, useMemoFirebase } from '@/firebase';
+import { useFirestore } from '@/firebase';
 import PortfolioCard from '@/components/portfolio-card';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
-import { Search, SlidersHorizontal, PackageSearch } from 'lucide-react';
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetTrigger,
-  SheetClose
-} from "@/components/ui/sheet";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Label } from '@/components/ui/label';
-import { collection, query, orderBy, limit, startAfter, DocumentData, QueryDocumentSnapshot, where } from 'firebase/firestore';
-import type { Project } from '@/lib/types';
+import { Search, PackageSearch, SlidersHorizontal } from 'lucide-react';
+import { collection, query, orderBy, limit, startAfter, DocumentData, QueryDocumentSnapshot, where, getDocs, Query, doc, getDoc } from 'firebase/firestore';
+import type { Project, Designer } from '@/lib/types';
 import LoadingPage from '../loading';
 import { useSearchParams, useRouter, usePathname } from 'next/navigation';
 import ProjectDetailModal from '@/components/project-detail-modal';
@@ -25,121 +16,193 @@ import { AnimatePresence } from 'framer-motion';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Card, CardContent } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
-import { useIntersectionObserver } from '@/hooks/use-intersection-observer';
 import { PREDEFINED_TAGS } from '@/lib/predefined-tags';
-import { ScrollArea } from '@/components/ui/scroll-area';
-
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger, SheetClose } from "@/components/ui/sheet";
+import { Check } from 'lucide-react';
+import Image from 'next/image';
+import { TAG_VISUALS } from '@/lib/tag-visuals';
 
 const PROJECTS_PER_PAGE = 12;
 
 export default function BrowsePage() {
   const [searchTerm, setSearchTerm] = useState('');
-  const [sortBy, setSortBy] = useState('trending');
   const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<'viewCount' | 'likeCount' | null>(null);
   
-  const [pages, setPages] = useState<QueryDocumentSnapshot<DocumentData>[]>([]);
-  const [allProjects, setAllProjects] = useState<Project[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [lastDoc, setLastDoc] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
   const [hasMore, setHasMore] = useState(true);
-  
+  const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
+  // Batch fetch designers for all projects
+  const [designers, setDesigners] = useState<Record<string, Designer>>({});
+
   const searchParams = useSearchParams();
   const router = useRouter();
   const pathname = usePathname();
 
   const selectedProjectId = searchParams.get('projectId');
   const db = useFirestore();
+  const loadMoreRef = useRef<HTMLDivElement>(null);
   
-  const projectsQuery = useMemoFirebase(() => {
-    if (!db) return null;
-    let baseQuery = collection(db, 'projects');
-    
-    let q;
-    if (sortBy === 'latest') {
-      q = query(baseQuery, orderBy('createdAt', 'desc'));
-    } else if (sortBy === 'popular') {
-      q = query(baseQuery, orderBy('likeCount', 'desc'));
-    } else { // trending
-      q = query(baseQuery, orderBy('viewCount', 'desc'));
+  // Drag-to-scroll state
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [startX, setStartX] = useState(0);
+  const [scrollLeft, setScrollLeft] = useState(0);
+
+  // Optimized: Use useCallback to prevent recreating handlers on every render
+  const onMouseDown = useCallback((e: React.MouseEvent) => {
+    if (!scrollContainerRef.current) return;
+    setIsDragging(true);
+    setStartX(e.pageX - scrollContainerRef.current.offsetLeft);
+    setScrollLeft(scrollContainerRef.current.scrollLeft);
+    scrollContainerRef.current.style.cursor = 'grabbing';
+    scrollContainerRef.current.style.userSelect = 'none';
+  }, []);
+
+  const onMouseLeaveOrUp = useCallback(() => {
+    if (!isDragging) return;
+    setIsDragging(false);
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.style.cursor = 'grab';
+      scrollContainerRef.current.style.userSelect = 'auto';
     }
-    
-    if (activeTag) {
-      q = query(q, where('tags', 'array-contains', activeTag));
-    }
+  }, [isDragging]);
+
+  const onMouseMove = useCallback((e: React.MouseEvent) => {
+    if (!isDragging || !scrollContainerRef.current) return;
+    e.preventDefault();
+    const x = e.pageX - scrollContainerRef.current.offsetLeft;
+    const walk = (x - startX) * 2; // scroll-fast
+    scrollContainerRef.current.scrollLeft = scrollLeft - walk;
+  }, [isDragging, startX, scrollLeft]);
 
 
-    q = query(q, limit(PROJECTS_PER_PAGE));
-    const lastDoc = pages[pages.length - 1];
-    if (lastDoc) {
+  const fetchProjects = useCallback(async (isInitialLoad = false) => {
+    if (!db) return;
+    if (!isInitialLoad && !hasMore) return;
+
+    if (isInitialLoad) {
+      setIsLoading(true);
+      setProjects([]);
+      setLastDoc(null);
+      setHasMore(true);
+    } else {
+      setIsLoadingMore(true);
+    }
+
+    try {
+      let q: Query<DocumentData> = collection(db, 'projects');
+
+      if (activeTag) {
+        q = query(q, where('tags', 'array-contains', activeTag));
+      }
+      
+      if (sortBy) {
+        q = query(q, orderBy(sortBy, 'desc'));
+      } else {
+        q = query(q, orderBy('createdAt', 'desc'));
+      }
+      
+      q = query(q, limit(PROJECTS_PER_PAGE));
+
+      if (!isInitialLoad && lastDoc) {
         q = query(q, startAfter(lastDoc));
+      }
+
+      const querySnapshot = await getDocs(q);
+      const newProjects = querySnapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Project));
+
+      setProjects(prev => isInitialLoad ? newProjects : [...prev, ...newProjects]);
+
+      const newLastDoc = querySnapshot.docs[querySnapshot.docs.length - 1];
+      setLastDoc(newLastDoc || null);
+      setHasMore(querySnapshot.docs.length === PROJECTS_PER_PAGE);
+
+      // Batch fetch designers for new projects
+      if (newProjects.length > 0) {
+        const newDesignerIds = Array.from(new Set(newProjects.map(p => p.designerId)))
+          .filter(id => !designers[id]); // Only fetch designers we don't have
+
+        if (newDesignerIds.length > 0) {
+          const designerPromises = newDesignerIds.map(id => getDoc(doc(db, 'users', id)));
+          const designerDocs = await Promise.all(designerPromises);
+
+          const newDesigners: Record<string, Designer> = {};
+          designerDocs.forEach(docSnap => {
+            if (docSnap.exists()) {
+              newDesigners[docSnap.id] = { ...docSnap.data(), id: docSnap.id } as Designer;
+            }
+          });
+
+          setDesigners(prev => ({ ...prev, ...newDesigners }));
+        }
+      }
+      
+    } catch (error) {
+      console.error("Error fetching projects: ", error);
+      if (error instanceof Error && error.message.includes('requires an index')) {
+          console.warn("Composite index required, falling back to no specific ordering for this query.");
+          if (activeTag) setSortBy(null);
+      }
+    } finally {
+        setIsLoading(false);
+        setIsLoadingMore(false);
     }
-    return q;
-  }, [db, sortBy, pages, activeTag]);
+  }, [db, activeTag, lastDoc, hasMore, sortBy, designers]);
 
-  const { data: newProjects, isLoading, error, snapshot } = useCollection<Project>(projectsQuery);
-
-  const loadMoreRef = useRef<HTMLDivElement | null>(null);
-  const isIntersecting = useIntersectionObserver(loadMoreRef);
-
-  const loadMore = useCallback(() => {
-    if (snapshot && snapshot.docs.length > 0) {
-      const lastDoc = snapshot.docs[snapshot.docs.length - 1];
-      setPages(prev => [...prev, lastDoc]);
-    }
-  }, [snapshot]);
-
+  // Initial load and filter changes
   useEffect(() => {
-    if (newProjects) {
-        setAllProjects(prev => {
-             // Create a Set of new project IDs for efficient lookup
-            const newProjectIds = new Set(newProjects.map(p => p.id));
-            
-            // Filter out any projects in the previous state that are also in the new batch
-            const filteredPrev = prev.filter(p => !newProjectIds.has(p.id));
+    fetchProjects(true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTag, sortBy]);
 
-            const combined = [...filteredPrev, ...newProjects];
-
-            // Sort the combined array based on the current sort order
-             return combined.sort((a,b) => {
-                 if (sortBy === 'latest') return (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0);
-                 if (sortBy === 'popular') return b.likeCount - a.likeCount;
-                 return b.viewCount - a.viewCount;
-             });
-        });
-    }
-     if (snapshot) {
-        setHasMore(snapshot.docs.length === PROJECTS_PER_PAGE);
-     }
-  }, [newProjects, snapshot, sortBy]);
-
-
+  // Infinite scroll observer
   useEffect(() => {
-    if (isIntersecting && hasMore && !isLoading) {
-      loadMore();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0].isIntersecting && hasMore && !isLoading && !isLoadingMore) {
+          fetchProjects(false);
+        }
+      },
+      { rootMargin: '200px' }
+    );
+    
+    const currentRef = loadMoreRef.current;
+    if (currentRef) {
+      observer.observe(currentRef);
     }
-  }, [isIntersecting, hasMore, isLoading, loadMore]);
 
-  const resetAndSort = (newSortBy: string) => {
-    setSortBy(newSortBy);
-    setAllProjects([]);
-    setPages([]);
-    setHasMore(true);
-  }
+    return () => {
+      if (currentRef) {
+        observer.unobserve(currentRef);
+      }
+    };
+  }, [loadMoreRef, hasMore, isLoading, isLoadingMore, fetchProjects]);
 
-  const handleTagClick = (tag: string) => {
-    setAllProjects([]);
-    setPages([]);
-    setHasMore(true);
-    setActiveTag(tag === activeTag ? null : tag);
-  }
+  // Optimized: Use useCallback for tag and sort handlers
+  const handleTagClick = useCallback((tag: string | null) => {
+    setActiveTag(prevTag => {
+      const newTag = prevTag === tag ? null : tag;
+      return newTag;
+    });
+  }, []);
+
+  const handleSortChange = useCallback((sortOption: 'viewCount' | 'likeCount' | null) => {
+    setSortBy(sortOption);
+  }, []);
 
   const filteredProjects = useMemo(() => {
-    if (!allProjects) return [];
-    if (!searchTerm) return allProjects;
+    if (!projects) return [];
+    if (!searchTerm) return projects;
 
-    return allProjects.filter(project =>
+    return projects.filter(project =>
       project.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
       (project.tags && project.tags.some(tag => tag.toLowerCase().includes(searchTerm.toLowerCase())))
     );
-  }, [allProjects, searchTerm]);
+  }, [projects, searchTerm]);
 
   const handleModalClose = () => {
     const params = new URLSearchParams(searchParams);
@@ -147,9 +210,39 @@ export default function BrowsePage() {
     router.replace(`${pathname}?${params.toString()}`, { scroll: false });
   }
 
+  const renderSkeletons = () => (
+     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-8">
+        {Array.from({ length: 12 }).map((_, i) => (
+            <Card key={i} className={cn("overflow-hidden group transition-shadow duration-300 w-full h-full")}>
+              <CardContent className="p-0">
+                <Skeleton className="aspect-video w-full" />
+                <div className="p-4 flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                        <Skeleton className="h-6 w-6 rounded-full" />
+                        <Skeleton className="h-4 w-24" />
+                    </div>
+                    <div className="flex items-center gap-3">
+                       <Skeleton className="h-4 w-8" />
+                       <Skeleton className="h-4 w-8" />
+                    </div>
+                </div>
+              </CardContent>
+            </Card>
+        ))}
+    </div>
+  );
+  
+  const sortOptions = [
+    { value: null, label: 'Eng so\'nggilar' },
+    { value: 'viewCount', label: 'Trenddagilar' },
+    { value: 'likeCount', label: 'Mashhurlar' },
+  ];
+
+  const allFilterTags = ['Barchasi', ...PREDEFINED_TAGS];
+
   return (
     <>
-    <AnimatePresence>
+      <AnimatePresence>
         {selectedProjectId && (
           <ProjectDetailModal 
             projectId={selectedProjectId} 
@@ -157,113 +250,109 @@ export default function BrowsePage() {
           />
         )}
       </AnimatePresence>
-    <div className="py-8 px-[10px]">
-       <div className="sticky top-14 md:top-[68px] z-40 bg-background/95 backdrop-blur-lg -mx-[10px] px-4 py-4 mb-8 border-b">
+      <div className="pb-8 px-4 md:px-6 lg:px-8">
+       <div className="sticky top-14 md:top-[68px] z-40 bg-background/95 backdrop-blur-lg -mx-4 md:-mx-6 lg:-mx-8 px-4 md:px-6 lg:px-8 py-4 mb-8 border-b">
         <div className="flex flex-col gap-4 max-w-full mx-auto">
-          <div className="flex items-center gap-2">
-            <Sheet>
-              <SheetTrigger asChild>
-                <Button variant="outline" className="h-11">
-                  <SlidersHorizontal className="mr-2 h-4 w-4" />
-                  Saralash
-                </Button>
-              </SheetTrigger>
-              <SheetContent>
-                <SheetHeader>
-                  <SheetTitle>Saralash</SheetTitle>
-                </SheetHeader>
-                <div className="py-4">
-                  <RadioGroup value={sortBy} onValueChange={resetAndSort}>
-                    <div className="flex items-center space-x-2 py-2">
-                      <RadioGroupItem value="trending" id="trending" />
-                      <Label htmlFor="trending">Trenddagilar</Label>
+          <div className="flex gap-2">
+              <div className="relative w-full">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-5 w-5 text-muted-foreground" />
+                  <Input
+                    type="search"
+                    placeholder="Loyiha yoki teg bo'yicha qidirish..."
+                    className="w-full pl-10 h-11 text-base"
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                  />
+              </div>
+              <Sheet>
+                <SheetTrigger asChild>
+                    <Button variant="outline" size="icon" className="h-11 w-11 flex-shrink-0">
+                        <SlidersHorizontal className="h-5 w-5"/>
+                    </Button>
+                </SheetTrigger>
+                <SheetContent>
+                    <SheetHeader>
+                        <SheetTitle>Saralash</SheetTitle>
+                    </SheetHeader>
+                    <div className="py-4">
+                        {sortOptions.map(option => (
+                           <SheetClose asChild key={option.label}>
+                                <button
+                                    onClick={() => handleSortChange(option.value as 'viewCount' | 'likeCount' | null)}
+                                    className={cn(
+                                        "w-full text-left p-3 rounded-md flex items-center justify-between",
+                                        sortBy === option.value ? "bg-secondary font-semibold" : "hover:bg-secondary/80"
+                                    )}
+                                >
+                                    {option.label}
+                                    {sortBy === option.value && <Check className="h-4 w-4" />}
+                                </button>
+                           </SheetClose>
+                        ))}
                     </div>
-                    <div className="flex items-center space-x-2 py-2">
-                      <RadioGroupItem value="latest" id="latest" />
-                      <Label htmlFor="latest">Eng so'nggilari</Label>
-                    </div>
-                    <div className="flex items-center space-x-2 py-2">
-                      <RadioGroupItem value="popular" id="popular" />
-                      <Label htmlFor="popular">Eng mashhurlari</Label>
-                    </div>
-                  </RadioGroup>
-                </div>
-                <SheetClose asChild>
-                  <Button className='w-full'>Ko'rsatish</Button>
-                </SheetClose>
-              </SheetContent>
-            </Sheet>
-            <div className="relative w-full">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-5 w-5 text-muted-foreground" />
-              <Input
-                type="search"
-                placeholder="Loyiha, dizayner yoki teg bo'yicha qidirish..."
-                className="w-full pl-10 h-11 text-base"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-              />
+                </SheetContent>
+              </Sheet>
+          </div>
+          <div
+            ref={scrollContainerRef}
+            className="w-full overflow-x-auto no-scrollbar cursor-grab"
+            onMouseDown={onMouseDown}
+            onMouseLeave={onMouseLeaveOrUp}
+            onMouseUp={onMouseLeaveOrUp}
+            onMouseMove={onMouseMove}
+          >
+             <div className="flex gap-3 pb-2">
+                {allFilterTags.map(tag => {
+                  const visual = TAG_VISUALS[tag] || { icon: Search, imageUrl: 'https://picsum.photos/seed/default/200/100' };
+                  const Icon = visual.icon;
+                  const isAllButton = tag === 'Barchasi';
+                  const currentActiveTag = activeTag ?? 'Barchasi';
+                  
+                  return (
+                    <button
+                      key={tag}
+                      onClick={() => handleTagClick(isAllButton ? null : tag)}
+                      className={cn(
+                          "relative flex items-center gap-2 h-12 pl-4 pr-5 rounded-lg overflow-hidden shrink-0 text-white group",
+                          "transition-all duration-300 ease-in-out transform hover:scale-105",
+                          currentActiveTag === tag ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : "ring-1 ring-transparent"
+                      )}
+                    >
+                      <Image
+                        src={visual.imageUrl}
+                        alt={tag}
+                        fill
+                        className="object-cover transition-transform duration-500 group-hover:scale-110"
+                        data-ai-hint="abstract background"
+                      />
+                      <div className="absolute inset-0 bg-black/50 group-hover:bg-black/40 transition-colors"></div>
+                      <Icon className="relative z-10 h-5 w-5 shrink-0" />
+                      <span className="relative z-10 font-semibold whitespace-nowrap">{tag}</span>
+                    </button>
+                  )
+                })}
             </div>
           </div>
-          <ScrollArea className="w-full whitespace-nowrap mt-4">
-             <div className="flex gap-2 pb-2">
-                 <Button 
-                    variant={activeTag === null ? 'default' : 'outline'}
-                    onClick={() => handleTagClick(null!)}
-                    className="rounded-full h-9 px-4"
-                  >
-                    Barchasi
-                  </Button>
-                {[...PREDEFINED_TAGS].slice(0, 15).map(tag => (
-                  <Button 
-                    key={tag}
-                    variant={activeTag === tag ? 'default' : 'outline'}
-                    onClick={() => handleTagClick(tag)}
-                    className="rounded-full h-9 px-4"
-                  >
-                    {tag}
-                  </Button>
-                ))}
-            </div>
-          </ScrollArea>
         </div>
       </div>
       
-      {isLoading && allProjects.length === 0 ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-8">
-            {Array.from({ length: 12 }).map((_, i) => (
-                <Card key={i} className={cn("overflow-hidden group transition-shadow duration-300 w-full h-full")}>
-                  <CardContent className="p-0">
-                    <Skeleton className="aspect-video w-full" />
-                    <div className="p-4 flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                            <Skeleton className="h-6 w-6 rounded-full" />
-                            <Skeleton className="h-4 w-24" />
-                        </div>
-                        <div className="flex items-center gap-3">
-                           <Skeleton className="h-4 w-8" />
-                           <Skeleton className="h-4 w-8" />
-                        </div>
-                    </div>
-                  </CardContent>
-                </Card>
-            ))}
-        </div>
-      ) : error ? (
-        <div className="text-center py-16 text-destructive-foreground bg-destructive/10 border border-destructive/20 rounded-lg">
-            <p>Ma'lumotlarni yuklashda xatolik yuz berdi.</p>
-        </div>
+      {isLoading ? (
+        renderSkeletons()
       ) : filteredProjects && filteredProjects.length > 0 ? (
         <>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-8">
             {filteredProjects.map(project => (
-                <PortfolioCard key={project.id} project={project} />
+                <PortfolioCard
+                  key={project.id}
+                  project={project}
+                  designer={designers[project.designerId] || null}
+                />
             ))}
             </div>
-            <div ref={loadMoreRef} className="h-10 mt-8">
-                {isLoading && allProjects.length > 0 && (
-                     <div className="flex justify-center items-center">
-                        <LoadingPage />
-                     </div>
+            <div ref={loadMoreRef} className="h-10 mt-8 flex justify-center items-center">
+                {isLoadingMore && <LoadingPage />}
+                {!hasMore && projects.length > PROJECTS_PER_PAGE && (
+                    <p className='text-muted-foreground'>Boshqa loyihalar yo'q.</p>
                 )}
             </div>
         </>
